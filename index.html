@@ -1,1 +1,340 @@
-Hi my name is xuan
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <title>手势互动柳树 Demo</title>
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+    body {
+      background: #0f172a;
+      color: #fff;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      height: 100vh;
+    }
+    #canvas-container {
+      position: relative;
+      width: 100vw;
+      height: 100vh;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+    /* 隐藏摄像头的真实画幅，仅用于 MediaPipe 提取坐标 */
+    #input-video {
+      display: none;
+    }
+    .ui-panel {
+      position: absolute;
+      top: 20px;
+      left: 20px;
+      background: rgba(15, 23, 42, 0.75);
+      backdrop-filter: blur(8px);
+      padding: 16px 20px;
+      border-radius: 12px;
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      box-shadow: 0 8px 32px rgba(0, 0, 0, 0.3);
+      z-index: 10;
+      max-width: 320px;
+    }
+    h1 {
+      font-size: 1.2rem;
+      margin-bottom: 8px;
+      color: #38bdf8;
+    }
+    p {
+      font-size: 0.85rem;
+      color: #94a3b8;
+      line-height: 1.4;
+      margin-bottom: 12px;
+    }
+    button {
+      background: #2563eb;
+      color: #fff;
+      border: none;
+      padding: 10px 16px;
+      border-radius: 6px;
+      cursor: pointer;
+      font-weight: 600;
+      transition: background 0.2s;
+      width: 100%;
+    }
+    button:hover {
+      background: #1d4ed8;
+    }
+    button:disabled {
+      background: #475569;
+      cursor: not-allowed;
+    }
+    .status {
+      margin-top: 10px;
+      font-size: 0.8rem;
+      color: #f59e0b;
+    }
+  </style>
+
+  <!-- 引入 MediaPipe Hands SDK -->
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+</head>
+<body>
+
+  <div id="canvas-container">
+    <canvas id="willow-canvas"></canvas>
+    
+    <div class="ui-panel">
+      <h1>🍃 灵动柳树交互</h1>
+      <p>点击上方按钮开启摄像头。伸出手掌，用<b>食指指尖</b>拂过画面，柳枝就会跟着你的手摆动。</p>
+      <button id="start-btn">开启摄像头与手势识别</button>
+      <div id="status" class="status">状态: 未初始化</div>
+    </div>
+  </div>
+
+  <video id="input-video" playsinline></video>
+
+  <script>
+    const canvas = document.getElementById('willow-canvas');
+    const ctx = canvas.getContext('2d');
+    const videoElement = document.getElementById('input-video');
+    const startBtn = document.getElementById('start-btn');
+    const statusDiv = document.getElementById('status');
+
+    let width, height;
+    let handPos = null; // 保存食指坐标 {x, y}
+
+    // Resize Canvas
+    function resize() {
+      width = canvas.width = window.innerWidth;
+      height = canvas.height = window.innerHeight;
+    }
+    window.addEventListener('resize', resize);
+    resize();
+
+    // -------------------------------------------------------------
+    // 柳树物理物理节点定义
+    // -------------------------------------------------------------
+    class BranchNode {
+      constructor(x, y, length) {
+        this.x = x;
+        this.y = y;
+        this.ox = x; // 原始/相对挂落位置
+        this.oy = y;
+        this.vx = 0;
+        this.vy = 0;
+      }
+    }
+
+    class WillowBranch {
+      constructor(startX, startY, segmentCount, segmentLength) {
+        this.nodes = [];
+        this.startX = startX;
+        this.startY = startY;
+
+        let curX = startX;
+        let curY = startY;
+
+        for (let i = 0; i < segmentCount; i++) {
+          // 给枝条加一点自然的弧度偏移
+          curX += (Math.random() - 0.5) * 5;
+          curY += segmentLength;
+          this.nodes.push(new BranchNode(curX, curY, segmentLength));
+        }
+      }
+
+      update(hand) {
+        let prevX = this.startX;
+        let prevY = this.startY;
+
+        for (let i = 0; i < this.nodes.length; i++) {
+          let node = this.nodes[i];
+
+          // 1. 手势交互力（类似推力或风吹）
+          if (hand) {
+            let dx = node.x - hand.x;
+            let dy = node.y - hand.y;
+            let dist = Math.sqrt(dx * dx + dy * dy);
+            let maxDist = 180; // 手影响的辐射半径
+
+            if (dist < maxDist && dist > 0) {
+              let force = (1 - dist / maxDist) * 3.5;
+              node.vx += (dx / dist) * force;
+              node.vy += (dy / dist) * force;
+            }
+          }
+
+          // 2. 自然回复力（重力感 & 弹性回到垂直状态）
+          let targetX = prevX + (Math.sin(Date.now() * 0.001 + i * 0.2) * 0.5); // 随风轻微摇摆
+          let targetY = prevY + 25; // 节点距离
+
+          node.vx += (targetX - node.x) * 0.03;
+          node.vy += (targetY - node.y) * 0.03;
+
+          // 3. 阻尼（空气阻力）
+          node.vx *= 0.88;
+          node.vy *= 0.88;
+
+          // 更新位置
+          node.x += node.vx;
+          node.y += node.vy;
+
+          prevX = node.x;
+          prevY = node.y;
+        }
+      }
+
+      draw(ctx) {
+        ctx.beginPath();
+        ctx.moveTo(this.startX, this.startY);
+
+        for (let i = 0; i < this.nodes.length - 1; i++) {
+          let xc = (this.nodes[i].x + this.nodes[i + 1].x) / 2;
+          let yc = (this.nodes[i].y + this.nodes[i + 1].y) / 2;
+          ctx.quadraticCurveTo(this.nodes[i].x, this.nodes[i].y, xc, yc);
+        }
+
+        ctx.strokeStyle = '#4ade80';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+
+        // 绘制柳叶
+        for (let i = 1; i < this.nodes.length; i++) {
+          if (i % 2 === 0) {
+            let n = this.nodes[i];
+            ctx.save();
+            ctx.translate(n.x, n.y);
+            ctx.fillStyle = '#86efac';
+            ctx.beginPath();
+            ctx.ellipse(0, 0, 7, 3, Math.PI / 4, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.restore();
+          }
+        }
+      }
+    }
+
+    // 初始化主树干与多条柳枝
+    const branches = [];
+    function initTree() {
+      branches.length = 0;
+      const mainX = width / 2;
+      const mainY = 50; // 主干起点
+
+      // 产生 30 条挂落的柳枝
+      for (let i = 0; i < 35; i++) {
+        let offsetX = (Math.random() - 0.5) * (width * 0.6);
+        let startY = mainY + Math.random() * 40;
+        let segments = 15 + Math.floor(Math.random() * 10);
+        branches.push(new WillowBranch(mainX + offsetX, startY, segments, 20));
+      }
+    }
+    initTree();
+
+    // -------------------------------------------------------------
+    // MediaPipe Hands 初始化
+    // -------------------------------------------------------------
+    const hands = new Hands({
+      locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+    });
+
+    hands.setOptions({
+      maxNumHands: 1,
+      modelComplexity: 1,
+      minDetectionConfidence: 0.5,
+      minTrackingConfidence: 0.5
+    });
+
+    hands.onResults((results) => {
+      if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+        const landmarks = results.multiHandLandmarks[0];
+        // 8号关键点为食指指尖 Index Finger Tip
+        const indexTip = landmarks[8];
+        
+        // 镜像翻转 X 轴（符合人眼看镜子的习惯）
+        handPos = {
+          x: (1 - indexTip.x) * width,
+          y: indexTip.y * height
+        };
+      } else {
+        handPos = null;
+      }
+    });
+
+    // -------------------------------------------------------------
+    // 主渲染循环 (Render Loop)
+    // -------------------------------------------------------------
+    function animate() {
+      // 绘制背景渐变
+      let bgGradient = ctx.createLinearGradient(0, 0, 0, height);
+      bgGradient.addColorStop(0, '#0284c7');
+      bgGradient.addColorStop(1, '#0f172a');
+      ctx.fillStyle = bgGradient;
+      ctx.fillRect(0, 0, width, height);
+
+      // 绘制主树干示意
+      ctx.beginPath();
+      ctx.moveTo(width / 2 - 200, 0);
+      ctx.lineTo(width / 2 + 200, 0);
+      ctx.strokeStyle = '#1e293b';
+      ctx.lineWidth = 30;
+      ctx.stroke();
+
+      // 更新和绘制所有柳枝
+      branches.forEach(branch => {
+        branch.update(handPos);
+        branch.draw(ctx);
+      });
+
+      // 绘制手势跟踪光圈
+      if (handPos) {
+        ctx.beginPath();
+        ctx.arc(handPos.x, handPos.y, 15, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(56, 189, 248, 0.6)';
+        ctx.shadowColor = '#38bdf8';
+        ctx.shadowBlur = 15;
+        ctx.fill();
+        ctx.shadowBlur = 0; // reset
+      }
+
+      requestAnimationFrame(animate);
+    }
+    animate();
+
+    // -------------------------------------------------------------
+    // 摄像头启动逻辑
+    // -------------------------------------------------------------
+    startBtn.addEventListener('click', async () => {
+      startBtn.disabled = true;
+      statusDiv.innerText = "正在加载手势模型与初始化摄像头...";
+
+      const camera = new Camera(videoElement, {
+        onFrame: async () => {
+          await hands.send({ image: videoElement });
+        },
+        width: 1280,
+        height: 720
+      });
+
+      try {
+        await camera.start();
+        statusDiv.style.color = '#4ade80';
+        statusDiv.innerText = "✅ 识别中！伸出食指指尖靠近柳枝吧。";
+      } catch (err) {
+        console.error(err);
+        statusDiv.style.color = '#ef4444';
+        statusDiv.innerText = "❌ 摄像头开启失败，请检查浏览器权限。";
+        startBtn.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>
